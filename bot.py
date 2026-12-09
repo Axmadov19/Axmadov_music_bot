@@ -23,18 +23,24 @@ from aiogram.types import (
     FSInputFile
 )
 
-# ================= CONFIG =================
+# ==================================================
+# CONFIG
+# ==================================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "TOKENINGIZNI_BU_YERGA_QOYING")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "")
 PORT = int(os.getenv("PORT", "10000"))
 DB_PATH = os.getenv("DATABASE_PATH", "data/bot.sqlite3")
-MAX_SIZE = 48 * 1024 * 1024
 
-Path("downloads").mkdir(exist_ok=True)
+DOWNLOAD_DIR = Path("downloads")
+DOWNLOAD_DIR.mkdir(exist_ok=True)
 Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
+MAX_FILE_SIZE = 48 * 1024 * 1024
+MAX_VIDEO_SECONDS = 60
+
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("Axmadov_music")
 
 bot = Bot(
     BOT_TOKEN,
@@ -44,9 +50,26 @@ dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
+# User tasks and temporary files
 active_tasks = {}
+media_cache = {}
+music_cache = {}
 
-# ================= DATABASE =================
+# Only public links from these platforms are accepted.
+ALLOWED_DOMAINS = {
+    "youtube.com", "youtu.be",
+    "tiktok.com",
+    "instagram.com",
+    "facebook.com", "fb.watch",
+    "twitter.com", "x.com",
+    "vimeo.com",
+    "reddit.com", "redd.it",
+    "twitch.tv"
+}
+
+# ==================================================
+# DATABASE
+# ==================================================
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -59,23 +82,15 @@ async def init_db():
         CREATE TABLE IF NOT EXISTS history(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER,
+            title TEXT,
             kind TEXT,
-            title TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS favorites(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            title TEXT,
-            url TEXT,
-            UNIQUE(user_id,url)
         );
         """)
         await db.commit()
 
 
-async def language(user_id):
+async def get_lang(user_id):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT OR IGNORE INTO users(user_id) VALUES(?)",
@@ -87,104 +102,130 @@ async def language(user_id):
         )
         row = await cur.fetchone()
         await db.commit()
-        return row[0]
+        return row[0] if row else "uz"
 
 
-async def save_history(user_id, kind, title):
+async def set_lang(user_id, lang):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO history(user_id,kind,title) VALUES(?,?,?)",
-            (user_id, kind, title[:200])
+            "INSERT OR REPLACE INTO users(user_id,lang) VALUES(?,?)",
+            (user_id, lang)
         )
         await db.commit()
 
 
-# ================= TEXTS =================
+async def save_history(user_id, title, kind):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO history(user_id,title,kind) VALUES(?,?,?)",
+            (user_id, title[:200], kind)
+        )
+        await db.commit()
 
-TEXTS = {
+
+# ==================================================
+# LANGUAGES
+# ==================================================
+
+TEXT = {
     "uz": {
-        "welcome": "👋 <b>Axmadov_music</b> botiga xush kelibsiz!\n\n🎵 Musiqa qidiring.\n🎬 Video yuklang.\n❤️ Sevimlilaringizni saqlang.\n🕘 Tarixni ko'ring.",
-        "help": "ℹ️ <b>Yordam</b>\n\n/music — Musiqa qidirish\n/video — Video yuklash\n/playlist — Sevimlilar\n/history — Tarix\n/stats — Statistika\n/lang — Til\n/stop — To'xtatish",
-        "music": "🎵 Qo'shiq yoki ijrochi nomini yuboring:",
-        "video": "🎬 Ruxsatingiz bor video havolasini yuboring:",
+        "welcome": "👋 <b>Axmadov_music_bot</b> ga xush kelibsiz!",
+        "help": (
+            "ℹ️ <b>Yordam</b>\n\n"
+            "/start — Botni boshlash\n"
+            "/music — Musiqa qidirish\n"
+            "/video — Video yuklash\n"
+            "/history — Tarix\n"
+            "/lang — Tilni almashtirish\n"
+            "/stop — Jarayonni to'xtatish"
+        ),
+        "music": "🎵 Qo'shiq nomi yoki ijrochi ismini yuboring:",
+        "video": "🎬 Ochiq video havolasini yuboring:",
         "search": "🔎 Qidirilmoqda...",
-        "loading": "⏳ Yuklanmoqda...",
+        "loading": "⏳ Video tayyorlanmoqda...",
+        "not_found": "❌ Hech narsa topilmadi.",
         "error": "❌ Xatolik yuz berdi. Qayta urinib ko'ring.",
-        "empty": "Hech narsa topilmadi.",
+        "language": "🌐 Tilni tanlang:",
         "stopped": "🛑 Jarayon to'xtatildi.",
-        "no_task": "Faol jarayon mavjud emas.",
-        "lang": "Tilni tanlang:",
-        "saved": "❤️ Sevimlilarga saqlandi!",
+        "no_task": "Faol jarayon yo'q.",
+        "rights": "Faqat yuklashga ruxsatingiz bor videolardan foydalaning.",
+        "choose": "👇 Kerakli amalni tanlang:",
+        "bad_url": "Bu havola qo'llab-quvvatlanmaydi yoki ochiq emas.",
+        "too_big": "Fayl Telegram uchun juda katta.",
         "history_empty": "Tarix hozircha bo'sh.",
-        "playlist_empty": "Sevimlilar hozircha bo'sh.",
-        "rights": "⚠️ Faqat yuklashga ruxsatingiz bo'lgan videolardan foydalaning."
+        "music_denied": "Bu trekni MP3 qilib yuklashga ruxsat berilmagan.",
+        "music_wait": "🎵 Musiqa qidirilmoqda..."
     },
     "ru": {
-        "welcome": "👋 Добро пожаловать в Axmadov_music!",
-        "help": "ℹ️ Помощь\n/music — Музыка\n/video — Видео\n/playlist — Избранное\n/history — История\n/stats — Статистика\n/lang — Язык\n/stop — Стоп",
-        "music": "🎵 Введите название песни:",
-        "video": "🎬 Отправьте разрешённую ссылку:",
+        "welcome": "👋 Добро пожаловать в Axmadov_music_bot!",
+        "help": "/music — Музыка\n/video — Видео\n/history — История\n/lang — Язык\n/stop — Стоп",
+        "music": "🎵 Введите название песни или исполнителя:",
+        "video": "🎬 Отправьте публичную ссылку на видео:",
         "search": "🔎 Поиск...",
-        "loading": "⏳ Загрузка...",
+        "loading": "⏳ Подготовка видео...",
+        "not_found": "❌ Ничего не найдено.",
         "error": "❌ Произошла ошибка.",
-        "empty": "Ничего не найдено.",
+        "language": "🌐 Выберите язык:",
         "stopped": "🛑 Остановлено.",
         "no_task": "Нет активного процесса.",
-        "lang": "Выберите язык:",
-        "saved": "❤️ Сохранено!",
+        "rights": "Используйте только видео, которые разрешено скачивать.",
+        "choose": "👇 Выберите действие:",
+        "bad_url": "Ссылка не поддерживается или закрыта.",
+        "too_big": "Файл слишком большой.",
         "history_empty": "История пуста.",
-        "playlist_empty": "Избранное пусто.",
-        "rights": "⚠️ Загружайте только разрешённые материалы."
+        "music_denied": "Загрузка этого трека не разрешена.",
+        "music_wait": "🎵 Ищем музыку..."
     },
     "en": {
-        "welcome": "👋 Welcome to Axmadov_music!",
-        "help": "ℹ️ Help\n/music — Music\n/video — Video\n/playlist — Favorites\n/history — History\n/stats — Statistics\n/lang — Language\n/stop — Stop",
-        "music": "🎵 Enter a song name:",
-        "video": "🎬 Send an authorized video link:",
+        "welcome": "👋 Welcome to Axmadov_music_bot!",
+        "help": "/music — Music\n/video — Video\n/history — History\n/lang — Language\n/stop — Stop",
+        "music": "🎵 Enter a song or artist name:",
+        "video": "🎬 Send a public video link:",
         "search": "🔎 Searching...",
-        "loading": "⏳ Downloading...",
+        "loading": "⏳ Preparing video...",
+        "not_found": "❌ Nothing found.",
         "error": "❌ An error occurred.",
-        "empty": "Nothing found.",
+        "language": "🌐 Choose a language:",
         "stopped": "🛑 Stopped.",
         "no_task": "No active task.",
-        "lang": "Choose language:",
-        "saved": "❤️ Saved!",
+        "rights": "Only use videos you are authorized to download.",
+        "choose": "👇 Choose an action:",
+        "bad_url": "This link is unsupported or private.",
+        "too_big": "File is too large.",
         "history_empty": "History is empty.",
-        "playlist_empty": "Favorites are empty.",
-        "rights": "⚠️ Only download content you are authorized to use."
+        "music_denied": "Downloading this track is not allowed.",
+        "music_wait": "🎵 Searching for music..."
     }
 }
 
 
-async def t(user_id, key):
-    lang = await language(user_id)
-    return TEXTS.get(lang, TEXTS["uz"]).get(key, key)
+async def tr(user_id, key):
+    lang = await get_lang(user_id)
+    return TEXT.get(lang, TEXT["uz"]).get(key, key)
 
 
-# ================= KEYBOARDS =================
+# ==================================================
+# KEYBOARDS
+# ==================================================
 
-def main_menu():
+def main_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[
             [
-                KeyboardButton(text="🎵 Music Search"),
-                KeyboardButton(text="🎬 Video Download")
+                KeyboardButton(text="🎵 Musiqa qidirish"),
+                KeyboardButton(text="🎬 Video yuklash")
             ],
             [
-                KeyboardButton(text="❤️ My Playlist"),
-                KeyboardButton(text="🕘 History")
+                KeyboardButton(text="ℹ️ Yordam"),
+                KeyboardButton(text="🌐 Til")
             ],
-            [
-                KeyboardButton(text="📊 My Stats"),
-                KeyboardButton(text="🌐 Language")
-            ],
-            [KeyboardButton(text="ℹ️ Help")]
+            [KeyboardButton(text="⏹ To'xtatish")]
         ],
         resize_keyboard=True
     )
 
 
-def lang_keyboard():
+def language_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🇺🇿 O'zbekcha", callback_data="lang:uz"),
         InlineKeyboardButton(text="🇷🇺 Русский", callback_data="lang:ru"),
@@ -192,458 +233,734 @@ def lang_keyboard():
     ]])
 
 
-# ================= START =================
+def media_keyboard(key):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="⭕ ROUND",
+            callback_data=f"round:{key}"
+        ),
+        InlineKeyboardButton(
+            text="🎵 MUSIC",
+            callback_data=f"extract:{key}"
+        )
+    ]])
 
-@router.message(Command("start"))
-async def start(message: Message):
-    await message.answer(
-        await t(message.from_user.id, "welcome"),
-        reply_markup=main_menu()
+
+# ==================================================
+# FFMPEG
+# ==================================================
+
+async def ffmpeg(*args):
+    process = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-y",
+        *map(str, args),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE
+    )
+
+    _, stderr = await process.communicate()
+
+    if process.returncode != 0:
+        raise RuntimeError(
+            stderr.decode(errors="ignore")[-1500:]
+        )
+
+
+async def make_round(source, destination):
+    # Convert ordinary video to a square Telegram video note.
+    await ffmpeg(
+        "-i", source,
+        "-t", str(MAX_VIDEO_SECONDS),
+        "-vf",
+        "scale=640:640:force_original_aspect_ratio=increase,"
+        "crop=640:640,setsar=1",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "25",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-ar", "44100",
+        "-movflags", "+faststart",
+        destination
     )
 
 
-@router.message(Command("help"))
-@router.message(F.text == "ℹ️ Help")
-async def help_cmd(message: Message):
-    await message.answer(await t(message.from_user.id, "help"))
+async def make_rectangle(source, destination):
+    # Convert a circular video note into a normal 16:9 video.
+    # Blurred background keeps the full original picture visible.
+    filter_graph = (
+        "[0:v]split=2[bg][fg];"
+        "[bg]scale=960:540:force_original_aspect_ratio=increase,"
+        "crop=960:540,boxblur=20:10[blur];"
+        "[fg]scale=960:540:force_original_aspect_ratio=decrease[front];"
+        "[blur][front]overlay=(W-w)/2:(H-h)/2,"
+        "format=yuv420p[v]"
+    )
 
-
-@router.message(Command("lang"))
-@router.message(F.text == "🌐 Language")
-async def lang_cmd(message: Message):
-    await message.answer(
-        await t(message.from_user.id, "lang"),
-        reply_markup=lang_keyboard()
+    await ffmpeg(
+        "-i", source,
+        "-filter_complex", filter_graph,
+        "-map", "[v]",
+        "-map", "0:a?",
+        "-t", str(MAX_VIDEO_SECONDS),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "25",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-movflags", "+faststart",
+        destination
     )
 
 
-@router.callback_query(F.data.startswith("lang:"))
-async def change_lang(callback: CallbackQuery):
-    lang = callback.data.split(":")[1]
-    if lang not in TEXTS:
-        await callback.answer("Invalid language")
+async def extract_mp3(source, destination):
+    await ffmpeg(
+        "-i", source,
+        "-vn",
+        "-codec:a", "libmp3lame",
+        "-q:a", "3",
+        destination
+    )
+
+
+# ==================================================
+# MEDIA FILE STORAGE
+# ==================================================
+
+def store_media(user_id, path):
+    key = uuid.uuid4().hex[:12]
+    media_cache[key] = {
+        "user_id": user_id,
+        "path": str(path),
+        "used": set()
+    }
+    return key
+
+
+def get_media(user_id, key):
+    item = media_cache.get(key)
+
+    if not item or item["user_id"] != user_id:
+        return None
+
+    path = Path(item["path"])
+
+    if not path.exists():
+        media_cache.pop(key, None)
+        return None
+
+    return item
+
+
+def mark_media_used(key, action):
+    item = media_cache.get(key)
+
+    if not item:
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT OR REPLACE INTO users(user_id,lang) VALUES(?,?)",
-            (callback.from_user.id, lang)
-        )
-        await db.commit()
+    item["used"].add(action)
 
-    await callback.message.edit_text(TEXTS[lang]["welcome"])
-    await callback.answer("Language updated")
+    if item["used"] == {"round", "extract"}:
+        path = Path(item["path"])
+        if path.exists():
+            path.unlink()
+        media_cache.pop(key, None)
 
 
-# ================= MUSIC SEARCH =================
+# ==================================================
+# VIDEO LINK DOWNLOAD
+# ==================================================
 
-async def music_search(query):
-    async with aiohttp.ClientSession() as session:
-        async with session.get(
-            "https://itunes.apple.com/search",
-            params={
-                "term": query,
-                "entity": "song",
-                "limit": 5
-            },
-            timeout=aiohttp.ClientTimeout(total=20)
-        ) as response:
-            response.raise_for_status()
-            data = await response.json()
-            return data.get("results", [])
-
-
-@router.message(Command("music"))
-@router.message(F.text == "🎵 Music Search")
-async def music_cmd(message: Message):
-    await message.answer(await t(message.from_user.id, "music"))
-
-
-async def show_music(message, query):
-    results = await music_search(query)
-
-    if not results:
-        await message.answer(await t(message.from_user.id, "empty"))
-        return
-
-    for item in results:
-        title = item.get("trackName", "Unknown")
-        artist = item.get("artistName", "Unknown")
-        preview = item.get("previewUrl")
-
-        if not preview:
-            continue
-
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(
-                text="❤️ Saqlash",
-                callback_data=f"fav:{item.get('trackId')}"
-            )
-        ]])
-
-        await message.answer_audio(
-            audio=preview,
-            title=title,
-            performer=artist,
-            caption=f"🎵 <b>{title}</b>\n👤 {artist}\n\n<i>30 soniyalik preview</i>",
-            reply_markup=kb
-        )
-
-        await save_history(
-            message.from_user.id,
-            "music",
-            title
-        )
-
-
-@router.callback_query(F.data.startswith("fav:"))
-async def add_favorite(callback: CallbackQuery):
-    track_id = callback.data.split(":")[1]
-
+def valid_video_url(url):
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                "https://itunes.apple.com/lookup",
-                params={"id": track_id},
-                timeout=aiohttp.ClientTimeout(total=15)
-            ) as response:
-                data = await response.json()
+        parsed = urlparse(url)
 
-        item = data.get("results", [{}])[0]
-        title = item.get("trackName", "Unknown")
-        url = item.get("previewUrl")
+        if parsed.scheme not in ("http", "https"):
+            return False
 
-        if not url:
-            await callback.answer("Preview topilmadi", show_alert=True)
-            return
+        host = (parsed.hostname or "").lower()
 
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "INSERT OR IGNORE INTO favorites(user_id,title,url) VALUES(?,?,?)",
-                (callback.from_user.id, title, url)
-            )
-            await db.commit()
+        if not host or host in ("localhost", "127.0.0.1"):
+            return False
 
-        await callback.answer(await t(callback.from_user.id, "saved"))
+        return any(
+            host == domain or host.endswith("." + domain)
+            for domain in ALLOWED_DOMAINS
+        )
 
     except Exception:
-        logger.exception("Favorite error")
-        await callback.answer("Xatolik", show_alert=True)
-
-
-# ================= VIDEO =================
-
-@router.message(Command("video"))
-@router.message(F.text == "🎬 Video Download")
-async def video_cmd(message: Message):
-    await message.answer(await t(message.from_user.id, "video"))
-
-
-ALLOWED_HOSTS = {
-    "youtube.com", "www.youtube.com", "youtu.be",
-    "m.youtube.com", "instagram.com", "www.instagram.com",
-    "tiktok.com", "www.tiktok.com", "vm.tiktok.com"
-}
+        return False
 
 
 async def download_video(url):
-    filename = f"downloads/{uuid.uuid4().hex}.%(ext)s"
+    prefix = uuid.uuid4().hex
+    output_template = str(DOWNLOAD_DIR / f"{prefix}.%(ext)s")
 
     options = {
-        "format": "best[ext=mp4]/best",
-        "outtmpl": filename,
+        "format": (
+            "best[ext=mp4]/best"
+        ),
+        "outtmpl": output_template,
         "noplaylist": True,
         "quiet": True,
-        "max_filesize": MAX_SIZE,
-        "socket_timeout": 20,
-        "retries": 2
+        "no_warnings": True,
+        "max_filesize": MAX_FILE_SIZE,
+        "socket_timeout": 25,
+        "retries": 2,
+        "merge_output_format": "mp4"
     }
 
     def worker():
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=True)
-            path = ydl.prepare_filename(info)
-            return path, info.get("title", "Video")
+            title = info.get("title", "Video")
+
+        candidates = list(DOWNLOAD_DIR.glob(prefix + ".*"))
+        candidates = [
+            p for p in candidates
+            if p.is_file() and not p.name.endswith(".part")
+        ]
+
+        if not candidates:
+            raise FileNotFoundError("Downloaded file not found")
+
+        path = max(candidates, key=lambda p: p.stat().st_size)
+
+        if path.stat().st_size > MAX_FILE_SIZE:
+            path.unlink(missing_ok=True)
+            raise ValueError("File too large")
+
+        return str(path), title
 
     return await asyncio.to_thread(worker)
 
 
-async def process_video(message, url, status):
+async def send_video_result(message, path, title):
+    key = store_media(message.from_user.id, path)
+
+    await message.answer_video(
+        FSInputFile(path),
+        caption=f"📥 <b>Video tayyor!</b>\n{title[:150]}",
+        supports_streaming=True,
+        reply_markup=media_keyboard(key)
+    )
+
+    await save_history(
+        message.from_user.id,
+        title,
+        "video"
+    )
+
+
+async def process_video_link(message, url, status):
     user_id = message.from_user.id
     path = None
 
     try:
         path, title = await download_video(url)
 
-        if not os.path.exists(path):
+        if not Path(path).exists():
             raise FileNotFoundError("File not found")
 
-        if os.path.getsize(path) > MAX_SIZE:
-            raise ValueError("File too large")
-
-        await message.answer_video(
-            FSInputFile(path),
-            caption=f"🎬 {title}\n\n@Axmadov_music_bot",
-            supports_streaming=True
-        )
-
-        await save_history(user_id, "video", title)
+        await send_video_result(message, path, title)
         await status.delete()
 
     except asyncio.CancelledError:
-        await status.edit_text(await t(user_id, "stopped"))
+        await status.edit_text(await tr(user_id, "stopped"))
         raise
 
     except Exception:
-        logger.exception("Video error")
-        await status.edit_text(await t(user_id, "error"))
+        logger.exception("Video download failed")
+        await status.edit_text(await tr(user_id, "error"))
+
+        if path:
+            Path(path).unlink(missing_ok=True)
 
     finally:
-        if path and os.path.exists(path):
-            os.remove(path)
         active_tasks.pop(user_id, None)
 
 
-# ================= VIDEO NOTE =================
+# ==================================================
+# VIDEO BUTTON ACTIONS
+# ==================================================
 
-@router.message(F.video_note)
-async def video_note(message: Message):
-    status = await message.answer(
-        await t(message.from_user.id, "loading")
-    )
+@router.callback_query(F.data.startswith("round:"))
+async def round_callback(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    key = callback.data.split(":", 1)[1]
+    item = get_media(user_id, key)
 
-    path = f"downloads/{uuid.uuid4().hex}.mp4"
+    if not item:
+        await callback.answer("Video topilmadi. Qayta yuboring.", show_alert=True)
+        return
+
+    source = item["path"]
+    output = DOWNLOAD_DIR / f"{uuid.uuid4().hex}_round.mp4"
+    status = await callback.message.answer("⭕ Dumaloq video tayyorlanmoqda...")
 
     try:
-        file = await bot.get_file(message.video_note.file_id)
-        await bot.download_file(file.file_path, destination=path)
+        await make_round(source, output)
 
-        if os.path.getsize(path) > MAX_SIZE:
-            await status.edit_text("Fayl juda katta.")
-            return
+        if output.stat().st_size > MAX_FILE_SIZE:
+            raise ValueError("File too large")
+
+        await bot.send_video_note(
+            chat_id=callback.message.chat.id,
+            video_note=FSInputFile(output)
+        )
+
+        await save_history(user_id, "Round video", "round")
+        mark_media_used(key, "round")
+        await status.delete()
+        await callback.answer("Tayyor!")
+
+    except Exception:
+        logger.exception("Round conversion failed")
+        await status.edit_text(await tr(user_id, "error"))
+        await callback.answer("Xatolik yuz berdi")
+
+    finally:
+        output.unlink(missing_ok=True)
+
+
+@router.callback_query(F.data.startswith("extract:"))
+async def extract_callback(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    key = callback.data.split(":", 1)[1]
+    item = get_media(user_id, key)
+
+    if not item:
+        await callback.answer("Video topilmadi. Qayta yuboring.", show_alert=True)
+        return
+
+    output = DOWNLOAD_DIR / f"{uuid.uuid4().hex}.mp3"
+    status = await callback.message.answer("🎵 MP3 tayyorlanmoqda...")
+
+    try:
+        await extract_mp3(item["path"], output)
+
+        if output.stat().st_size > MAX_FILE_SIZE:
+            raise ValueError("MP3 file too large")
+
+        await bot.send_audio(
+            chat_id=callback.message.chat.id,
+            audio=FSInputFile(output),
+            title="Videodan ajratilgan audio",
+            performer="Axmadov_music"
+        )
+
+        await save_history(user_id, "Video audio", "music")
+        mark_media_used(key, "extract")
+        await status.delete()
+        await callback.answer("MP3 tayyor!")
+
+    except Exception:
+        logger.exception("MP3 extraction failed")
+        await status.edit_text(await tr(user_id, "error"))
+        await callback.answer("Xatolik yuz berdi")
+
+    finally:
+        output.unlink(missing_ok=True)
+
+
+# ==================================================
+# INCOMING TELEGRAM VIDEO
+# ==================================================
+
+@router.message(F.video)
+async def incoming_video(message: Message):
+    if not message.video:
+        return
+
+    if message.video.file_size and message.video.file_size > MAX_FILE_SIZE:
+        await message.answer(await tr(message.from_user.id, "too_big"))
+        return
+
+    status = await message.answer("⏳ Video qabul qilindi...")
+
+    source = DOWNLOAD_DIR / f"{uuid.uuid4().hex}_input.mp4"
+
+    try:
+        telegram_file = await bot.get_file(message.video.file_id)
+        await bot.download_file(
+            telegram_file.file_path,
+            destination=source
+        )
+
+        key = store_media(message.from_user.id, source)
+
+        await message.answer(
+            "🎬 <b>Video tayyor!</b>\n\n"
+            "Kerakli amalni tanlang:",
+            reply_markup=media_keyboard(key)
+        )
+
+        await status.delete()
+
+    except Exception:
+        logger.exception("Incoming video failed")
+        await status.edit_text(await tr(message.from_user.id, "error"))
+        source.unlink(missing_ok=True)
+
+
+@router.message(F.video_note)
+async def incoming_video_note(message: Message):
+    if not message.video_note:
+        return
+
+    status = await message.answer("⏳ Dumaloq video to'rtburchakka aylantirilmoqda...")
+
+    source = DOWNLOAD_DIR / f"{uuid.uuid4().hex}_note.mp4"
+    output = DOWNLOAD_DIR / f"{uuid.uuid4().hex}_rectangle.mp4"
+
+    try:
+        telegram_file = await bot.get_file(message.video_note.file_id)
+
+        await bot.download_file(
+            telegram_file.file_path,
+            destination=source
+        )
+
+        await make_rectangle(source, output)
+
+        if output.stat().st_size > MAX_FILE_SIZE:
+            raise ValueError("File too large")
 
         await message.answer_video(
-            FSInputFile(path),
-            caption="📹 Axmadov_music"
+            FSInputFile(output),
+            caption="✅ Dumaloq video oddiy videoga aylantirildi.",
+            supports_streaming=True
         )
 
         await save_history(
             message.from_user.id,
-            "video",
-            "Video note"
+            "Round to rectangle",
+            "convert"
         )
 
         await status.delete()
 
     except Exception:
-        logger.exception("Video note error")
-        await status.edit_text(await t(message.from_user.id, "error"))
+        logger.exception("Video note conversion failed")
+        await status.edit_text(await tr(message.from_user.id, "error"))
 
     finally:
-        if os.path.exists(path):
-            os.remove(path)
+        source.unlink(missing_ok=True)
+        output.unlink(missing_ok=True)
 
 
-# ================= HISTORY =================
+# ==================================================
+# JAMENDO MUSIC SEARCH
+# ==================================================
 
-@router.message(Command("history"))
-@router.message(F.text == "🕘 History")
-async def history_cmd(message: Message):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT kind,title,created_at FROM history WHERE user_id=? ORDER BY id DESC LIMIT 10",
-            (message.from_user.id,)
-        )
-        rows = await cur.fetchall()
+async def search_music(query):
+    if not JAMENDO_CLIENT_ID:
+        raise RuntimeError("JAMENDO_CLIENT_ID is missing")
 
-    if not rows:
-        await message.answer(
-            await t(message.from_user.id, "history_empty")
-        )
+    params = {
+        "client_id": JAMENDO_CLIENT_ID,
+        "format": "json",
+        "namesearch": query,
+        "limit": 10,
+        "audioformat": "mp32",
+        "audiodlformat": "mp32"
+    }
+
+    timeout = aiohttp.ClientTimeout(total=25)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(
+            "https://api.jamendo.com/v3.0/tracks/",
+            params=params
+        ) as response:
+            response.raise_for_status()
+            data = await response.json()
+
+    results = data.get("results", [])
+
+    # Only tracks that explicitly allow downloading.
+    return [
+        track for track in results
+        if track.get("audiodownload_allowed") is True
+        and track.get("audiodownload")
+    ]
+
+
+async def download_music(url, destination):
+    timeout = aiohttp.ClientTimeout(total=120)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            response.raise_for_status()
+
+            total = 0
+
+            with open(destination, "wb") as file:
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    total += len(chunk)
+
+                    if total > MAX_FILE_SIZE:
+                        raise ValueError("Music file too large")
+
+                    file.write(chunk)
+
+
+@router.callback_query(F.data.startswith("song:"))
+async def send_music(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    track_id = callback.data.split(":", 1)[1]
+    track = music_cache.get(track_id)
+
+    if not track:
+        await callback.answer("Natija eskirgan. Qayta qidiring.", show_alert=True)
         return
 
-    text = "🕘 <b>Oxirgi amallar</b>\n\n"
-
-    for kind, title, date in rows:
-        icon = "🎵" if kind == "music" else "🎬"
-        text += f"{icon} {title}\n<small>{date}</small>\n\n"
-
-    await message.answer(text)
-
-
-# ================= PLAYLIST =================
-
-@router.message(Command("playlist"))
-@router.message(F.text == "❤️ My Playlist")
-async def playlist_cmd(message: Message):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT id,title,url FROM favorites WHERE user_id=? ORDER BY id DESC LIMIT 20",
-            (message.from_user.id,)
-        )
-        rows = await cur.fetchall()
-
-    if not rows:
-        await message.answer(
-            await t(message.from_user.id, "playlist_empty")
-        )
+    if not track.get("audiodownload_allowed"):
+        await callback.answer(await tr(user_id, "music_denied"), show_alert=True)
         return
 
-    for fav_id, title, url in rows:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="▶️ Tinglash", url=url),
+    url = track.get("audiodownload")
+
+    if not url:
+        await callback.answer(await tr(user_id, "music_denied"), show_alert=True)
+        return
+
+    output = DOWNLOAD_DIR / f"{uuid.uuid4().hex}.mp3"
+    status = await callback.message.answer("🎵 To'liq MP3 yuklanmoqda...")
+
+    try:
+        await download_music(url, output)
+
+        await bot.send_audio(
+            chat_id=callback.message.chat.id,
+            audio=FSInputFile(output),
+            title=track.get("name", "Unknown"),
+            performer=track.get("artist_name", "Unknown"),
+            duration=int(track.get("duration") or 0),
+            caption=(
+                "🎵 <b>To'liq audio</b>\n"
+                f"🎤 {track.get('artist_name', 'Unknown')}\n"
+                f"📄 Litsenziya: {track.get('license_ccurl', 'Jamendo')}"
+            )
+        )
+
+        await save_history(
+            user_id,
+            track.get("name", "Music"),
+            "music"
+        )
+
+        await status.delete()
+        await callback.answer("MP3 yuborildi!")
+
+    except Exception:
+        logger.exception("Music download failed")
+        await status.edit_text(await tr(user_id, "error"))
+        await callback.answer("Yuklab bo'lmadi")
+
+    finally:
+        output.unlink(missing_ok=True)
+
+
+async def show_music_results(message, query):
+    results = await search_music(query)
+
+    if not results:
+        await message.answer(await tr(message.from_user.id, "not_found"))
+        return
+
+    for track in results[:8]:
+        track_id = str(track["id"])
+        music_cache[track_id] = track
+
+        title = track.get("name", "Unknown")
+        artist = track.get("artist_name", "Unknown")
+        duration = int(track.get("duration") or 0)
+
+        minutes, seconds = divmod(duration, 60)
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
-                text="🗑 O'chirish",
-                callback_data=f"delfav:{fav_id}"
+                text="⬇️ To'liq MP3",
+                callback_data=f"song:{track_id}"
             )
         ]])
 
         await message.answer(
-            f"❤️ <b>{title}</b>",
-            reply_markup=kb
+            f"🎵 <b>{title}</b>\n"
+            f"🎤 {artist}\n"
+            f"⏱ {minutes}:{seconds:02d}",
+            reply_markup=keyboard
         )
 
 
-@router.callback_query(F.data.startswith("delfav:"))
-async def delete_favorite(callback: CallbackQuery):
-    fav_id = int(callback.data.split(":")[1])
+# ==================================================
+# COMMANDS
+# ==================================================
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "DELETE FROM favorites WHERE id=? AND user_id=?",
-            (fav_id, callback.from_user.id)
-        )
-        await db.commit()
-
-    await callback.message.edit_text("🗑 Sevimlilardan o'chirildi.")
-    await callback.answer()
-
-
-# ================= STATISTICS =================
-
-@router.message(Command("stats"))
-@router.message(F.text == "📊 My Stats")
-async def stats_cmd(message: Message):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT COUNT(*) FROM history WHERE user_id=?",
-            (message.from_user.id,)
-        )
-        total = (await cur.fetchone())[0]
-
-        cur = await db.execute(
-            "SELECT COUNT(*) FROM history WHERE user_id=? AND kind='music'",
-            (message.from_user.id,)
-        )
-        music = (await cur.fetchone())[0]
-
-        cur = await db.execute(
-            "SELECT COUNT(*) FROM history WHERE user_id=? AND kind='video'",
-            (message.from_user.id,)
-        )
-        video = (await cur.fetchone())[0]
-
+@router.message(Command("start"))
+async def start(message: Message):
+    await get_lang(message.from_user.id)
     await message.answer(
-        f"📊 <b>Sizning statistikangiz</b>\n\n"
-        f"Jami: {total}\n"
-        f"Musiqa: {music}\n"
-        f"Video: {video}"
+        await tr(message.from_user.id, "welcome"),
+        reply_markup=main_keyboard()
     )
 
 
-# ================= STOP =================
+@router.message(Command("help"))
+@router.message(F.text == "ℹ️ Yordam")
+async def help_command(message: Message):
+    await message.answer(await tr(message.from_user.id, "help"))
+
+
+@router.message(Command("music"))
+@router.message(F.text == "🎵 Musiqa qidirish")
+async def music_command(message: Message):
+    await message.answer(await tr(message.from_user.id, "music"))
+
+
+@router.message(Command("video"))
+@router.message(F.text == "🎬 Video yuklash")
+async def video_command(message: Message):
+    await message.answer(await tr(message.from_user.id, "video"))
+
+
+@router.message(Command("lang"))
+@router.message(F.text == "🌐 Til")
+async def language_command(message: Message):
+    await message.answer(
+        await tr(message.from_user.id, "language"),
+        reply_markup=language_keyboard()
+    )
+
+
+@router.callback_query(F.data.startswith("lang:"))
+async def change_language(callback: CallbackQuery):
+    lang = callback.data.split(":")[1]
+
+    if lang not in TEXT:
+        await callback.answer("Invalid language")
+        return
+
+    await set_lang(callback.from_user.id, lang)
+    await callback.message.edit_text(TEXT[lang]["welcome"])
+    await callback.answer("Til o'zgartirildi")
+
+
+@router.message(Command("history"))
+async def history_command(message: Message):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT title,kind,created_at FROM history "
+            "WHERE user_id=? ORDER BY id DESC LIMIT 15",
+            (message.from_user.id,)
+        )
+        rows = await cur.fetchall()
+
+    if not rows:
+        await message.answer(await tr(message.from_user.id, "history_empty"))
+        return
+
+    result = "🕘 <b>Oxirgi amallar</b>\n\n"
+
+    for title, kind, date in rows:
+        result += f"• {title} — {kind}\n"
+
+    await message.answer(result)
+
 
 @router.message(Command("stop"))
-async def stop_cmd(message: Message):
+@router.message(F.text == "⏹ To'xtatish")
+async def stop_command(message: Message):
     task = active_tasks.get(message.from_user.id)
 
     if task and not task.done():
         task.cancel()
-        await message.answer(await t(message.from_user.id, "stopped"))
+        await message.answer(await tr(message.from_user.id, "stopped"))
     else:
-        await message.answer(await t(message.from_user.id, "no_task"))
+        await message.answer(await tr(message.from_user.id, "no_task"))
 
 
-# ================= MAIN TEXT HANDLER =================
+# ==================================================
+# TEXT HANDLER
+# ==================================================
 
 @router.message(F.text)
 async def text_handler(message: Message):
     text = message.text.strip()
+    user_id = message.from_user.id
 
     if text.startswith("/"):
         return
 
-    if text in (
-        "🎵 Music Search", "🎬 Video Download",
-        "❤️ My Playlist", "🕘 History",
-        "📊 My Stats", "🌐 Language", "ℹ️ Help"
-    ):
+    if text in {
+        "🎵 Musiqa qidirish",
+        "🎬 Video yuklash",
+        "ℹ️ Yordam",
+        "🌐 Til",
+        "⏹ To'xtatish"
+    }:
         return
 
     if re.match(r"^https?://", text, re.I):
-        host = (urlparse(text).hostname or "").lower()
-
-        if host not in ALLOWED_HOSTS:
-            await message.answer("Bu havola qo'llab-quvvatlanmaydi.")
+        if not valid_video_url(text):
+            await message.answer(await tr(user_id, "bad_url"))
             return
-
-        user_id = message.from_user.id
 
         if user_id in active_tasks and not active_tasks[user_id].done():
-            await message.answer("Avvalgi jarayonni /stop orqali to'xtating.")
+            await message.answer("Avvalgi jarayonni /stop bilan to'xtating.")
             return
 
-        await message.answer(await t(user_id, "rights"))
-
-        status = await message.answer(await t(user_id, "loading"))
+        await message.answer(await tr(user_id, "rights"))
+        status = await message.answer(await tr(user_id, "loading"))
 
         task = asyncio.create_task(
-            process_video(message, text, status)
+            process_video_link(message, text, status)
         )
-
         active_tasks[user_id] = task
 
     else:
-        status = await message.answer(
-            await t(message.from_user.id, "search")
-        )
+        status = await message.answer(await tr(user_id, "music_wait"))
 
         try:
-            await show_music(message, text)
+            await show_music_results(message, text)
             await status.delete()
+
         except Exception:
-            logger.exception("Music search error")
-            await status.edit_text(
-                await t(message.from_user.id, "error")
-            )
+            logger.exception("Music search failed")
+            await status.edit_text(await tr(user_id, "error"))
 
 
-# ================= RENDER HEALTH SERVER =================
+# ==================================================
+# RENDER HEALTH CHECK
+# ==================================================
 
 async def health(request):
     return web.json_response({
         "status": "online",
-        "bot": "Axmadov_music"
+        "bot": "Axmadov_music_bot"
     })
 
 
 async def main():
-    if not BOT_TOKEN or BOT_TOKEN == "TOKENINGIZNI_BU_YERGA_QOYING":
-        raise RuntimeError("BOT_TOKEN ni Render Environment Variables ga kiriting.")
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is missing")
 
     await init_db()
 
-    await bot.set_my_commands([
-        BotCommand(command="start", description="Botni ishga tushirish"),
+    commands = [
+        BotCommand(command="start", description="Botni boshlash"),
         BotCommand(command="music", description="Musiqa qidirish"),
         BotCommand(command="video", description="Video yuklash"),
-        BotCommand(command="playlist", description="Sevimli musiqalar"),
-        BotCommand(command="history", description="Yuklashlar tarixi"),
-        BotCommand(command="stats", description="Statistika"),
-        BotCommand(command="lang", description="Tilni o'zgartirish"),
+        BotCommand(command="history", description="Tarix"),
+        BotCommand(command="lang", description="Tilni almashtirish"),
         BotCommand(command="help", description="Yordam"),
-        BotCommand(command="stop", description="Jarayonni to'xtatish"),
-    ])
+        BotCommand(command="stop", description="To'xtatish")
+    ]
+
+    await bot.set_my_commands(commands)
 
     app = web.Application()
     app.router.add_get("/", health)
@@ -655,8 +972,9 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
+    logger.info("Axmadov_music_bot started")
+
     try:
-        logger.info("Axmadov_music ishga tushdi!")
         await dp.start_polling(bot)
     finally:
         await runner.cleanup()
