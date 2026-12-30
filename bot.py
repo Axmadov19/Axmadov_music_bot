@@ -28,11 +28,11 @@ TOKEN = os.getenv("BOT_TOKEN")
 MAX_SIZE = 49 * 1024 * 1024  # Telegram bot limiti 50 MB
 DB_FILE = "data.json"
 HOSTS = ("instagram.com", "tiktok.com", "youtube.com", "youtu.be",
-         "facebook.com", "fb.watch", "twitter.com", "x.com")
+         "facebook.com", "fb.watch", "soundcloud.com", "twitter.com", "x.com")
 
 T = {
     "uz": {
-        "start": "Salom! Video havolasini yuboring yoki /music bilan qo'shiq qidiring.",
+        "start": "Assalomu alaykum, Axmadovning botiga xush kelibsiz!\n\nVideo havolasini yoki qo'shiq nomini yuboring.",
         "help": "/music - musiqa qidirish\n/video - video yuklash\n/history - tarix\n/lang - til\n/stop - to'xtatish",
         "ask_music": "Qo'shiq yoki ijrochi nomini yozing.",
         "ask_video": "Video havolasini yuboring.",
@@ -46,7 +46,7 @@ T = {
         "lang": "Tilni tanlang:", "ok": "✅ Til o'zgardi.",
     },
     "ru": {
-        "start": "Привет! Отправьте ссылку на видео или найдите песню через /music.",
+        "start": "Здравствуйте, добро пожаловать в бот Axmadov!\n\nОтправьте ссылку на видео или название песни.",
         "help": "/music - поиск музыки\n/video - скачать видео\n/history - история\n/lang - язык\n/stop - остановить",
         "ask_music": "Напишите название песни или исполнителя.",
         "ask_video": "Отправьте ссылку на видео.",
@@ -60,7 +60,7 @@ T = {
         "lang": "Выберите язык:", "ok": "✅ Язык изменён.",
     },
     "en": {
-        "start": "Hi! Send a video link or search a song with /music.",
+        "start": "Hello, welcome to Axmadov's bot!\n\nSend a video link or a song name.",
         "help": "/music - search music\n/video - download video\n/history - history\n/lang - language\n/stop - stop",
         "ask_music": "Type a song or artist name.",
         "ask_video": "Send a video link.",
@@ -122,9 +122,10 @@ def download(url, folder, audio, stop):
 
     opts = {
         "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
-        "format": "bestaudio[ext=m4a]/bestaudio" if audio
+        "format": "bestaudio[protocol^=http]/bestaudio/best" if audio
         else "best[ext=mp4][height<=720]/best[ext=mp4]/best",
-        "noplaylist": True, "quiet": True, "socket_timeout": 30,
+        "noplaylist": True, "quiet": True,
+        "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(), "socket_timeout": 30,
         "max_filesize": MAX_SIZE, "progress_hooks": [hook],
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -134,10 +135,20 @@ def download(url, folder, audio, stop):
     return (files[0] if files else None), info.get("title") or "video"
 
 
+links = {}  # qo'shiq id -> havola
+
+
 def search(query):
-    opts = {"quiet": True, "extract_flat": True, "socket_timeout": 30}
+    opts = {"quiet": True, "ignoreerrors": True, "socket_timeout": 30}
     with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(f"ytsearch10:{query}", download=False)["entries"]
+        entries = ydl.extract_info(f"scsearch15:{query}", download=False)["entries"]
+    results = []
+    for r in entries:
+        # 30 soniyalik namunalar va juda uzun yozuvlar tashlab yuboriladi
+        if r and 45 <= (r.get("duration") or 0) <= 900:
+            links[str(r["id"])] = r["webpage_url"]
+            results.append(r)
+    return results[:10]
 
 
 async def send_media(message, uid, url, audio):
@@ -332,7 +343,10 @@ async def set_lang(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("song:"))
 async def song(call: CallbackQuery):
     await call.answer()
-    url = "https://www.youtube.com/watch?v=" + call.data.split(":", 1)[1]
+    url = links.get(call.data.split(":", 1)[1])
+    if not url:
+        await call.message.answer("Qidiruvni qaytadan yozing.")
+        return
     await send_media(call.message, call.from_user.id, url, audio=True)
 
 
@@ -364,7 +378,7 @@ def card(results, page):
 
     def info(r):
         name = html.escape((r.get("title") or r["id"])[:55])
-        artist = html.escape((r.get("channel") or r.get("uploader") or "YouTube")[:30])
+        artist = html.escape((r.get("channel") or r.get("uploader") or "SoundCloud")[:30])
         return name, f"{artist} · {clock(r.get('duration'))}"
 
     name, meta = info(top)
