@@ -1,4 +1,4 @@
-aiogram>=3.13.0
-yt-dlp
-imageio-ffmpeg
+aiogram>=3.7
 aiohttp
+imageio-ffmpeg
+yt-dlp[default,deno]
