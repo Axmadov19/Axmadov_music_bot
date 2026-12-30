@@ -13,12 +13,16 @@ import imageio_ffmpeg
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
 from aiohttp import web
-from shazamio import Shazam
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BotCommand, CallbackQuery, FSInputFile,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
+
+try:
+    from shazamio import Shazam
+except Exception:  # o'rnatilmasa ham bot ishlayveradi
+    Shazam = None
 
 TOKEN = os.getenv("BOT_TOKEN")
 MAX_SIZE = 49 * 1024 * 1024  # Telegram bot limiti 50 MB
