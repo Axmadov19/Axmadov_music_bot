@@ -13,6 +13,7 @@ import imageio_ffmpeg
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
 from aiohttp import web
+from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -24,7 +25,8 @@ try:
 except Exception:  # o'rnatilmasa ham bot ishlayveradi
     Shazam = None
 
-TOKEN = os.getenv("BOT_TOKEN")
+# Ortiqcha bo'sh joy va qo'shtirnoqlar olib tashlanadi
+TOKEN = (os.getenv("BOT_TOKEN") or "").strip().strip("\"'").strip()
 MAX_SIZE = 49 * 1024 * 1024  # Telegram bot limiti 50 MB
 DB_FILE = "data.json"
 HOSTS = ("instagram.com", "tiktok.com", "youtube.com", "youtu.be",
@@ -447,6 +449,11 @@ async def main():
     if not TOKEN:
         raise SystemExit("BOT_TOKEN o'zgaruvchisi kiritilmagan")
     bot = Bot(TOKEN)
+    try:
+        await bot.get_me()
+    except TelegramUnauthorizedError:
+        await bot.session.close()
+        raise SystemExit("BOT_TOKEN noto'g'ri: @BotFather'dan yangi token olib, Render Environment'ga qo'ying")
     names = {"start": "Start the bot", "music": "Search music",
              "video": "Download video", "history": "History",
              "lang": "Change language", "help": "Help",
