@@ -5,12 +5,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
 from urllib.parse import urlparse
 
-import imageio_ffmpeg
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
 from aiohttp import web
@@ -30,6 +30,12 @@ except Exception:  # o'rnatilmasa ham bot ishlayveradi
 TOKEN = (os.getenv("BOT_TOKEN") or "").strip().strip("\"'").strip()
 # yt-dlp pip orqali o'rnatilgan deno'ni topa olishi uchun
 os.environ["PATH"] += os.pathsep + os.path.dirname(sys.executable)
+
+# Tizimda ffmpeg bo'lsa (Termux) o'shani, bo'lmasa (Render) paketdagini ishlatamiz
+FFMPEG = shutil.which("ffmpeg")
+if not FFMPEG:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 MAX_SIZE = 49 * 1024 * 1024  # Telegram bot limiti 50 MB
 DB_FILE = "data.json"
@@ -133,7 +139,7 @@ def download(url, folder, audio, stop):
         else "b[ext=mp4][height<=720]/bv*[height<=720]+ba/b",
         "merge_output_format": "mp4",  # ovoz va tasvir alohida bo'lsa birlashtiriladi
         "noplaylist": True, "quiet": True,
-        "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(), "socket_timeout": 30,
+        "ffmpeg_location": FFMPEG, "socket_timeout": 30,
         "max_filesize": MAX_SIZE, "progress_hooks": [hook],
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -272,7 +278,7 @@ async def send_media(message, uid, url, audio, name=""):
 
 async def ffmpeg(*args):
     proc = await asyncio.create_subprocess_exec(
-        imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", *args)
+        FFMPEG, "-y", "-loglevel", "error", *args)
     try:
         code = await asyncio.wait_for(proc.wait(), 180)
     finally:
