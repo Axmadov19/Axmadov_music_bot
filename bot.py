@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
 from urllib.parse import urlparse
@@ -27,10 +28,14 @@ except Exception:  # o'rnatilmasa ham bot ishlayveradi
 
 # Ortiqcha bo'sh joy va qo'shtirnoqlar olib tashlanadi
 TOKEN = (os.getenv("BOT_TOKEN") or "").strip().strip("\"'").strip()
+# yt-dlp pip orqali o'rnatilgan deno'ni topa olishi uchun
+os.environ["PATH"] += os.pathsep + os.path.dirname(sys.executable)
+
 MAX_SIZE = 49 * 1024 * 1024  # Telegram bot limiti 50 MB
 DB_FILE = "data.json"
 HOSTS = ("instagram.com", "tiktok.com", "youtube.com", "youtu.be",
-         "facebook.com", "fb.watch", "soundcloud.com", "twitter.com", "x.com")
+         "facebook.com", "fb.watch", "soundcloud.com",
+         "pinterest.com", "pin.it", "snapchat.com", "reddit.com", "vk.com", "likee.video", "twitter.com", "x.com")
 
 T = {
     "uz": {
@@ -125,7 +130,8 @@ def download(url, folder, audio, stop):
     opts = {
         "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
         "format": "bestaudio[protocol^=http]/bestaudio/best" if audio
-        else "best[ext=mp4][height<=720]/best[ext=mp4]/best",
+        else "b[ext=mp4][height<=720]/bv*[height<=720]+ba/b",
+        "merge_output_format": "mp4",  # ovoz va tasvir alohida bo'lsa birlashtiriladi
         "noplaylist": True, "quiet": True,
         "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(), "socket_timeout": 30,
         "max_filesize": MAX_SIZE, "progress_hooks": [hook],
@@ -215,7 +221,7 @@ def download_song(url, name, folder, stop):
     for r in entries:
         if r and score(query, r) >= 0.8 and 45 <= (r.get("duration") or 0) <= 900:
             return download(r["webpage_url"], tempfile.mkdtemp(dir=folder), True, stop)
-    raise RuntimeError("Qo'shiq topilmadi")
+    raise RuntimeError("YouTube bermadi, SoundCloud'da ham mos qo'shiq yo'q (Logs'ga qarang)")
 
 
 async def send_media(message, uid, url, audio, name=""):
@@ -251,9 +257,10 @@ async def send_media(message, uid, url, audio, name=""):
     except yt_dlp.utils.DownloadCancelled:
         if not stop.is_set():
             await message.answer(tr(uid, "big"))
-    except Exception:
+    except Exception as e:
         logging.exception("Yuklashda xato")
-        await message.answer(tr(uid, "error"))
+        # Sababni ko'rsatamiz, shunda muammoni aniqlash oson bo'ladi
+        await message.answer(f"{tr(uid, 'error')}\n\nSabab: {str(e)[:250]}")
     finally:
         jobs.pop(uid, None)
         if status:
